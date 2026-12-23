@@ -1,10 +1,10 @@
 import numpy as np
 
-from tidal.methods.global_rank_sparsity import (
+from cap_llm import (
     CAPCandidateKind,
     build_cap_candidate_pool,
-    select_cap_candidates,
     optimize_global_rank_sparsity_for_matrices,
+    select_cap_candidates,
 )
 
 
@@ -29,8 +29,12 @@ def test_cap_candidate_pool_exposes_stage_one_metadata_and_costs():
     assert pool.total_candidates > 0
     assert np.allclose(pool.reconstruct("layer_a"), structured_matrix(), atol=1e-3)
 
-    rank_candidates = [candidate for candidate in pool.candidates if candidate.kind is CAPCandidateKind.RANK]
-    sparse_candidates = [candidate for candidate in pool.candidates if candidate.kind is CAPCandidateKind.SPARSE]
+    rank_candidates = [
+        candidate for candidate in pool.candidates if candidate.kind is CAPCandidateKind.RANK
+    ]
+    sparse_candidates = [
+        candidate for candidate in pool.candidates if candidate.kind is CAPCandidateKind.SPARSE
+    ]
 
     assert rank_candidates
     assert sparse_candidates
@@ -40,7 +44,9 @@ def test_cap_candidate_pool_exposes_stage_one_metadata_and_costs():
 
 
 def test_cap_candidate_selection_respects_budget_and_tie_order():
-    pool = build_cap_candidate_pool({"b_layer": structured_matrix(), "a_layer": structured_matrix()}, max_iter=80)
+    pool = build_cap_candidate_pool(
+        {"b_layer": structured_matrix(), "a_layer": structured_matrix()}, max_iter=80
+    )
     scores = {candidate.id: 1.0 for candidate in pool.candidates}
 
     selected = select_cap_candidates(pool.candidates, scores=scores, budget=7)

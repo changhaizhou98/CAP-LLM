@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Mapping
+from functools import cached_property
 
 import numpy as np
 
@@ -13,6 +14,28 @@ class RPCAResult:
     sparse: np.ndarray
     iterations: int
     residual_norm: float
+    decomposition_eps: float = np.finfo(np.float64).eps
+
+    @cached_property
+    def svd(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Reuse the same singular directions throughout the mask search."""
+        return np.linalg.svd(self.low_rank, full_matrices=False)
+
+    @cached_property
+    def table(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        rows, cols = self.low_rank.shape
+        _, singular, _ = self.svd
+        # Exclude directions due only to floating-point residuals.
+        threshold = max(rows, cols) * self.decomposition_eps * singular[0]
+        ranks = np.flatnonzero(singular > threshold)
+        entries = np.flatnonzero(self.sparse)
+        kinds = np.concatenate(
+            [np.zeros(len(ranks), dtype=np.int64), np.ones(len(entries), dtype=np.int64)]
+        )
+        indices = np.concatenate([ranks, entries])
+        values = np.concatenate([singular[ranks], np.abs(self.sparse.ravel()[entries])])
+        costs = np.where(kinds == 0, rows + cols, 1)
+        return kinds, indices, values, costs, singular
 
 
 class CAPCandidateKind(str, Enum):
@@ -58,6 +81,7 @@ class CAPCompression:
     rank_mask: np.ndarray
     sparse_mask: np.ndarray
     parameter_count: int
+    factors: tuple[np.ndarray, np.ndarray] | None = None
 
     @property
     def reconstructed(self) -> np.ndarray:
@@ -101,12 +125,16 @@ def robust_pca(
     downstream Stage 2 logic is unchanged.
     """
 
+    if max_iter <= 0 or tol <= 0:
+        raise ValueError("max_iter and tol must be positive")
+    if np.ndim(matrix) != 2 or 0 in np.shape(matrix):
+        raise ValueError("matrix must be nonempty and 2D")
+    if not np.isfinite(matrix).all():
+        raise ValueError("matrix entries must be finite")
     if backend not in ("numpy", "torch"):
         raise ValueError("backend must be 'numpy' or 'torch'")
     if backend == "torch":
-        return _robust_pca_torch(
-            matrix, lam=lam, mu=mu, max_iter=max_iter, tol=tol, device=device
-        )
+        return _robust_pca_torch(matrix, lam=lam, mu=mu, max_iter=max_iter, tol=tol, device=device)
 
     w = np.asarray(matrix, dtype=np.float64)
     if w.ndim != 2:
@@ -133,7 +161,9 @@ def robust_pca(
         residual_norm = float(np.linalg.norm(residual, ord="fro") / norm_w)
         if residual_norm <= tol:
             break
-    return RPCAResult(low_rank=low_rank, sparse=sparse, iterations=iteration, residual_norm=residual_norm)
+    return RPCAResult(
+        low_rank=low_rank, sparse=sparse, iterations=iteration, residual_norm=residual_norm
+    )
 
 
 def _robust_pca_torch(
@@ -148,7 +178,7 @@ def _robust_pca_torch(
     """Torch ADMM robust PCA on the resolved device (float32), numpy result out."""
     import torch
 
-    from tidal.device import resolve_device
+    from cap_llm.device import resolve_device
 
     resolved = resolve_device(device)
     w = torch.as_tensor(np.asarray(matrix, dtype=np.float32), device=resolved)
@@ -173,7 +203,9 @@ def _robust_pca_torch(
         sigma_shrunk = torch.clamp(sigma - 1.0 / mu_v, min=0.0)
         low_rank = (u * sigma_shrunk) @ vt
         residual_in = w - low_rank + dual / mu_v
-        sparse = torch.sign(residual_in) * torch.clamp(torch.abs(residual_in) - lam_v / mu_v, min=0.0)
+        sparse = torch.sign(residual_in) * torch.clamp(
+            torch.abs(residual_in) - lam_v / mu_v, min=0.0
+        )
         residual = w - low_rank - sparse
         dual = dual + mu_v * residual
         residual_norm = float(torch.linalg.norm(residual) / norm_w)
@@ -182,41 +214,16 @@ def _robust_pca_torch(
     return RPCAResult(
         low_rank=low_rank.detach().cpu().numpy().astype(np.float64),
         sparse=sparse.detach().cpu().numpy().astype(np.float64),
+        decomposition_eps=np.finfo(np.float32).eps,
         iterations=iteration,
         residual_norm=residual_norm,
     )
 
 
-def _candidate_table(rpca: RPCAResult) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    rows, cols = rpca.low_rank.shape
-    u, sigma, vt = np.linalg.svd(rpca.low_rank, full_matrices=False)
-    sparse_abs = np.abs(rpca.sparse).ravel()
-
-    kinds: list[int] = []
-    indices: list[int] = []
-    values: list[float] = []
-    costs: list[int] = []
-    rank_cost = rows + cols
-    for index, value in enumerate(sigma):
-        if value > 0:
-            kinds.append(0)
-            indices.append(index)
-            values.append(float(value))
-            costs.append(rank_cost)
-    for flat_index, value in enumerate(sparse_abs):
-        if value > 0:
-            kinds.append(1)
-            indices.append(flat_index)
-            values.append(float(value))
-            costs.append(1)
-
-    return (
-        np.asarray(kinds, dtype=np.int64),
-        np.asarray(indices, dtype=np.int64),
-        np.asarray(values, dtype=np.float64),
-        np.asarray(costs, dtype=np.int64),
-        sigma,
-    )
+def _candidate_table(
+    rpca: RPCAResult,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    return rpca.table
 
 
 def _candidate_kind(kind_code: int) -> CAPCandidateKind:
@@ -291,10 +298,14 @@ def select_cap_candidates(
 
     if budget < 0:
         raise ValueError("budget must be non-negative")
-    score_map = scores or {candidate.id: candidate.value / max(float(candidate.cost), 1.0) for candidate in candidates}
+    score_map = scores or {
+        candidate.id: candidate.value / max(float(candidate.cost), 1.0) for candidate in candidates
+    }
     selected: list[CAPCandidate] = []
     used = 0
-    for candidate in sorted(candidates, key=lambda item: _candidate_sort_key(item, score_map.get(item.id, 0.0))):
+    for candidate in sorted(
+        candidates, key=lambda item: _candidate_sort_key(item, score_map.get(item.id, 0.0))
+    ):
         if used + candidate.cost > budget:
             continue
         selected.append(candidate)
@@ -302,31 +313,35 @@ def select_cap_candidates(
     return tuple(selected)
 
 
-def _selection_from_candidates(candidates: tuple[CAPCandidate, ...], selected: tuple[CAPCandidate, ...]) -> np.ndarray:
+def _selection_from_candidates(
+    candidates: tuple[CAPCandidate, ...], selected: tuple[CAPCandidate, ...]
+) -> np.ndarray:
     selected_ids = {candidate.id for candidate in selected}
     return np.asarray([candidate.id in selected_ids for candidate in candidates], dtype=bool)
 
 
-def _selected_candidates_from_selection(candidates: tuple[CAPCandidate, ...], selection: np.ndarray) -> tuple[CAPCandidate, ...]:
-    return tuple(candidate for candidate, selected in zip(candidates, selection.astype(bool)) if bool(selected))
+def _selected_candidates_from_selection(
+    candidates: tuple[CAPCandidate, ...], selection: np.ndarray
+) -> tuple[CAPCandidate, ...]:
+    return tuple(
+        candidate
+        for candidate, selected in zip(candidates, selection.astype(bool))
+        if bool(selected)
+    )
 
 
 def _compression_from_selection(rpca: RPCAResult, selection: np.ndarray) -> CAPCompression:
-    rows, cols = rpca.low_rank.shape
-    u, sigma, vt = np.linalg.svd(rpca.low_rank, full_matrices=False)
-    kinds, indices, _, costs, _ = _candidate_table(rpca)
+    u, sigma, vt = rpca.svd
+    kinds, indices, _, costs, _ = rpca.table
+    if len(selection) != len(costs):
+        raise ValueError("selection must match the candidate pool")
     rank_mask = np.zeros_like(sigma, dtype=bool)
     sparse_mask_flat = np.zeros(rpca.sparse.size, dtype=bool)
-
-    for selected, kind, index in zip(selection.astype(bool), kinds, indices):
-        if not selected:
-            continue
-        if kind == 0:
-            rank_mask[index] = True
-        else:
-            sparse_mask_flat[index] = True
-
-    low_rank = (u * (sigma * rank_mask)) @ vt
+    rank_mask[indices[(kinds == 0) & selection]] = True
+    sparse_mask_flat[indices[(kinds == 1) & selection]] = True
+    left = u[:, rank_mask] * sigma[rank_mask]
+    right = vt[rank_mask, :]
+    low_rank = left @ right
     sparse_mask = sparse_mask_flat.reshape(rpca.sparse.shape)
     sparse = rpca.sparse * sparse_mask
     return CAPCompression(
@@ -335,6 +350,7 @@ def _compression_from_selection(rpca: RPCAResult, selection: np.ndarray) -> CAPC
         rank_mask=rank_mask,
         sparse_mask=sparse_mask,
         parameter_count=int(np.sum(costs * selection)),
+        factors=(left, right),
     )
 
 
@@ -398,7 +414,12 @@ def optimize_global_rank_sparsity(
     if len(values) == 0:
         empty = np.zeros(0, dtype=bool)
         compression = _compression_from_selection(rpca, empty)
-        step = CAPPolicyStep(1, -_relative_error(matrix_array, compression), _relative_error(matrix_array, compression), 0)
+        step = CAPPolicyStep(
+            1,
+            -_relative_error(matrix_array, compression),
+            _relative_error(matrix_array, compression),
+            0,
+        )
         return CAPSearchResult(compression, step.reward, tuple([step] * policy_steps))
 
     rng = np.random.default_rng(seed)
@@ -447,7 +468,11 @@ def optimize_global_rank_sparsity(
 
         baseline = 0.9 * baseline + 0.1 * step_best_reward
         logits += learning_rate * grad / float(samples_per_step)
-        history.append(CAPPolicyStep(step, float(step_best_reward), float(step_best_error), int(step_best_cost)))
+        history.append(
+            CAPPolicyStep(
+                step, float(step_best_reward), float(step_best_error), int(step_best_cost)
+            )
+        )
 
     final_compression = _compression_from_selection(rpca, best_selection)
     final_reward = -_relative_error(matrix_array, final_compression)
@@ -482,8 +507,17 @@ def _compressions_from_global_selection(
     }
 
 
-def _global_default_loss(matrices: dict[str, np.ndarray], compressions: dict[str, CAPCompression]) -> float:
-    return float(np.mean([_relative_error(matrices[name], compression) for name, compression in compressions.items()]))
+def _global_default_loss(
+    matrices: dict[str, np.ndarray], compressions: dict[str, CAPCompression]
+) -> float:
+    return float(
+        np.mean(
+            [
+                _relative_error(matrices[name], compression)
+                for name, compression in compressions.items()
+            ]
+        )
+    )
 
 
 def _project_probabilities(probs: np.ndarray, costs: np.ndarray, budget: int) -> np.ndarray:
@@ -491,7 +525,7 @@ def _project_probabilities(probs: np.ndarray, costs: np.ndarray, budget: int) ->
     expected = float(np.sum(clipped * costs))
     if expected > budget:
         clipped = clipped * (float(budget) / (expected + 1e-12))
-    return np.clip(clipped, 1e-3, 1.0 - 1e-3)
+    return clipped
 
 
 def _select_by_probabilities(probs: np.ndarray, costs: np.ndarray, budget: int) -> np.ndarray:
@@ -536,8 +570,12 @@ def optimize_global_rank_sparsity_for_matrices(
     if learning_rate <= 0:
         raise ValueError("learning_rate must be positive")
 
-    matrix_arrays = {name: np.asarray(matrix, dtype=np.float64) for name, matrix in matrices.items()}
-    pool = build_cap_candidate_pool(matrix_arrays, lam=lam, max_iter=max_iter, backend=backend, device=device)
+    matrix_arrays = {
+        name: np.asarray(matrix, dtype=np.float64) for name, matrix in matrices.items()
+    }
+    pool = build_cap_candidate_pool(
+        matrix_arrays, lam=lam, max_iter=max_iter, backend=backend, device=device
+    )
     rpcas = dict(pool.decompositions)
     offsets: dict[str, tuple[int, int]] = {}
     values_list: list[np.ndarray] = []
@@ -550,17 +588,26 @@ def optimize_global_rank_sparsity_for_matrices(
         offsets[name] = (cursor, cursor + len(values))
         cursor += len(values)
 
+    def score_fn(comps: dict[str, CAPCompression]) -> float:
+        value = (
+            float(evaluator(comps))
+            if evaluator is not None
+            else _global_default_loss(matrix_arrays, comps)
+        )
+        if not np.isfinite(value):
+            raise ValueError("calibration loss must be finite")
+        return value
+
     if cursor == 0:
         selection = np.zeros(0, dtype=bool)
         compressions = _compressions_from_global_selection(rpcas, offsets, selection)
-        return CAPGlobalSearchResult(compressions, 0, _global_default_loss(matrix_arrays, compressions), tuple(), tuple())
+        return CAPGlobalSearchResult(compressions, 0, score_fn(compressions), (), ())
 
     values = np.concatenate(values_list)
     costs = np.concatenate(costs_list).astype(np.float64)
     rng = np.random.default_rng(seed)
     probs = values / (float(values.max()) + 1e-12)
     probs = _project_probabilities(np.clip(probs, 0.05, 0.95), costs, total_budget)
-    score_fn = evaluator or (lambda comps: _global_default_loss(matrix_arrays, comps))
 
     initial_selection = _select_by_probabilities(probs, costs, total_budget)
     initial_compressions = _compressions_from_global_selection(rpcas, offsets, initial_selection)
@@ -580,7 +627,11 @@ def optimize_global_rank_sparsity_for_matrices(
             loss = float(score_fn(compressions))
             overflow = max(0, cost - total_budget) / max(float(total_budget), 1.0)
             penalized_loss = loss + budget_penalty * overflow
-            grad += (penalized_loss - baseline) * (sample.astype(np.float64) - probs) / (probs * (1.0 - probs) + 1e-8)
+            grad += (
+                (penalized_loss - baseline)
+                * (sample.astype(np.float64) - probs)
+                / (probs * (1.0 - probs) + 1e-8)
+            )
             if cost <= total_budget and loss < best_loss:
                 best_loss = loss
                 best_selection = sample.copy()
@@ -588,7 +639,9 @@ def optimize_global_rank_sparsity_for_matrices(
                 step_best_loss = penalized_loss
                 step_best_cost = cost
         baseline = 0.9 * baseline + 0.1 * step_best_loss
-        probs = _project_probabilities(probs - learning_rate * grad / float(samples_per_step), costs, total_budget)
+        probs = _project_probabilities(
+            probs - learning_rate * grad / float(samples_per_step), costs, total_budget
+        )
         history.append(CAPGlobalPolicyStep(step, float(step_best_loss), int(step_best_cost)))
 
     deterministic = _select_by_probabilities(probs, costs, total_budget)

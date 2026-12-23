@@ -1,6 +1,6 @@
 import numpy as np
 
-from tidal.methods.global_rank_sparsity.core import (
+from cap_llm.core import (
     build_cap_candidate_pool,
     robust_pca,
 )

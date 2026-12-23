@@ -1,19 +1,17 @@
 import json
-import subprocess
-import sys
 
 import pytest
 import torch
 from torch import nn
 
-from tidal.methods.global_rank_sparsity.experiments import (
+from cap_llm.experiments import (
     build_text_calibration_batches,
     causal_lm_loss,
     load_calibration_texts,
     load_pruner_target_names,
     summarize_cap_run,
 )
-from tidal.methods.global_rank_sparsity.torch import run_cap_compression
+from cap_llm.layers import run_cap_compression
 
 
 class FakeTokenizer:
@@ -43,13 +41,17 @@ class TinyCausalLm(nn.Module):
         logits = self.proj(self.embed(input_ids))
         loss = None
         if labels is not None:
-            loss = torch.nn.functional.cross_entropy(logits.view(-1, logits.size(-1)), labels.view(-1))
+            loss = torch.nn.functional.cross_entropy(
+                logits.view(-1, logits.size(-1)), labels.view(-1)
+            )
         return type("Output", (), {"loss": loss, "logits": logits})
 
 
 def test_load_pruner_target_names_from_text_json_jsonl_and_torch_state(tmp_path):
     text_path = tmp_path / "targets.txt"
-    text_path.write_text("# comment\nmodel.layers.0.self_attn.q_proj.weight\n\nmodel.layers.0.mlp.down_proj.weight_mask\n")
+    text_path.write_text(
+        "# comment\nmodel.layers.0.self_attn.q_proj.weight\n\nmodel.layers.0.mlp.down_proj.weight_mask\n"
+    )
 
     json_list_path = tmp_path / "targets.json"
     json_list_path.write_text(json.dumps(["a.weight", "b.weight_mask"]))
@@ -94,7 +96,9 @@ def test_load_calibration_texts_and_build_batches(tmp_path):
     batch = batches[0]
     assert set(batch) == {"input_ids", "attention_mask", "labels"}
     assert batch["input_ids"].shape == (2, 6)
-    assert torch.equal(batch["input_ids"], batch["labels"])
+    assert torch.equal(
+        batch["input_ids"].masked_fill(batch["attention_mask"] == 0, -100), batch["labels"]
+    )
 
     with pytest.raises(ValueError, match="calibration texts"):
         build_text_calibration_batches(FakeTokenizer(), [], max_length=6)
@@ -106,7 +110,9 @@ class NoPaddingTokenizer(FakeTokenizer):
     def __call__(self, text, **kwargs):
         if kwargs.get("padding") is not None:
             raise ValueError("tokenizer has no pad token")
-        return super().__call__(text, **{key: value for key, value in kwargs.items() if key != "padding"})
+        return super().__call__(
+            text, **{key: value for key, value in kwargs.items() if key != "padding"}
+        )
 
 
 def test_build_batches_pads_without_requiring_tokenizer_pad_token():
@@ -155,17 +161,3 @@ def test_causal_lm_loss_and_summary_are_json_friendly():
     assert summary["pruner_target_count"] == 3
     assert summary["calibration_batches"] == 1
     assert isinstance(summary["layers"], list)
-
-
-def test_hf_cap_experiment_help_runs_without_model_download():
-    script = "examples/global_rank_sparsity/hf_cap_experiment.py"
-    result = subprocess.run(
-        [sys.executable, script, "--help"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    assert "--pruner-targets" in result.stdout
-    assert "--calibration-data" in result.stdout
-    assert "--summary-json" in result.stdout

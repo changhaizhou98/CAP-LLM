@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cap-llm"
+version = "0.1.0"
+description = "Global low-rank and sparse allocation for language model compression"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "torch>=2.1"]
+
+[project.optional-dependencies]
+hf = ["transformers>=4.40", "safetensors>=0.4"]
+test = ["pytest>=8"]
+
+[project.scripts]
+cap-llm = "cap_llm.cli:main"
+
+[project.urls]
+Source = "https://github.com/changhaizhou98/CAP-LLM"
+
+[tool.setuptools]
+packages = ["cap_llm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

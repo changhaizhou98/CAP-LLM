@@ -1,13 +1,13 @@
 import torch
 from torch import nn
 
-from tidal.model_support import build_pruned_module_name_filter
-from tidal.methods.global_rank_sparsity.torch import (
+from cap_llm.layers import (
     CAPPackedLinear,
     build_cap_calibration_evaluator,
     collect_cap_targets,
     run_cap_compression,
 )
+from cap_llm.model_support import build_pruned_module_name_filter
 
 
 class TinyAttention(nn.Module):
@@ -117,7 +117,9 @@ def test_run_cap_compression_returns_compressed_model_and_metadata():
     assert result.layer_summaries
     assert isinstance(result.compressed_model.model.layers[0].self_attn.q_proj, CAPPackedLinear)
     assert isinstance(model.model.layers[0].self_attn.q_proj, nn.Linear)
-    assert {summary.name for summary in result.layer_summaries} <= {target.name for target in result.targets}
+    assert {summary.name for summary in result.layer_summaries} <= {
+        target.name for target in result.targets
+    }
 
 
 def test_cap_packed_linear_low_rank_zero_sparse_forward_avoids_weight_reconstruction(monkeypatch):
@@ -128,7 +130,9 @@ def test_cap_packed_linear_low_rank_zero_sparse_forward_avoids_weight_reconstruc
     inputs = torch.tensor([[1.0, -1.0], [2.0, 3.0]], dtype=torch.float32)
 
     def fail_reconstruction():
-        raise AssertionError("dense reconstruction should not be used for zero-sparse low-rank forward")
+        raise AssertionError(
+            "dense reconstruction should not be used for zero-sparse low-rank forward"
+        )
 
     monkeypatch.setattr(packed, "reconstructed_weight", fail_reconstruction)
 
