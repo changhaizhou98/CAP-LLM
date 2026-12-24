@@ -44,8 +44,9 @@ def summarize_cap_run(
         "compressed_layers": len(result.layer_summaries),
         "parameter_count": result.global_result.parameter_count,
         "budget_scope": "low-rank factors plus sparse values, excluding indices and bias",
-        "selected_candidates": len(result.global_result.selected_candidates),
-        "best_loss": result.global_result.best_loss,
+        "selected_candidates": result.global_result.selected_count,
+        "final_loss": result.global_result.final_loss,
+        "best_loss": result.global_result.final_loss,
         "layers": [layer.__dict__ for layer in result.layer_summaries[:max_layers]],
     }
     if pruner_target_count is not None:

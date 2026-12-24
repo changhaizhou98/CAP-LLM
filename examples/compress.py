@@ -30,15 +30,16 @@ def main():
         inputs, expected = batch
         return mse_loss(candidate(inputs), expected)
 
-    budget = 448
+    budget = 320
     result = run_cap_compression(
         model,
         total_budget=budget,
         calibration_batches=[(calibration, targets)],
         loss_fn=calibration_loss,
         max_iter=80,
-        policy_steps=12,
-        samples_per_step=6,
+        policy_steps=60,
+        samples_per_step=16,
+        learning_rate=0.001,
         seed=11,
     )
     selected = result.compressed_model.eval()
@@ -58,7 +59,7 @@ def main():
                 b.numel() * b.element_size() for b in selected.buffers()
             ),
             "layers": [{"rank": m.rank, "sparse_values": m.sparse_entries} for m in layers],
-            "calibration_mse": result.global_result.best_loss,
+            "calibration_mse": result.global_result.final_loss,
             "test_mse": mse_loss(selected(held_out), model(held_out)).item(),
         }
     print(json.dumps(report, indent=2, allow_nan=False))

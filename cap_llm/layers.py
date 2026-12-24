@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from cap_llm.core import (
     CAPCompression,
     CAPGlobalSearchResult,
+    _fp32_products,
     compress_global_rank_sparsity,
     optimize_global_rank_sparsity,
     optimize_global_rank_sparsity_for_matrices,
@@ -140,11 +141,11 @@ class CAPPackedLinear(nn.Module):
     def from_compression(cls, module: nn.Linear, compression: CAPCompression) -> CAPPackedLinear:
         left, right = _factorize_low_rank(compression)
         sparse = torch.from_numpy(compression.sparse).to(
-            dtype=module.weight.dtype, device=module.weight.device
+            dtype=torch.float32, device=module.weight.device
         )
         return cls(
-            left.to(dtype=module.weight.dtype, device=module.weight.device),
-            right.to(dtype=module.weight.dtype, device=module.weight.device),
+            left.to(device=module.weight.device),
+            right.to(device=module.weight.device),
             sparse,
             module.bias,
             parameter_count=compression.parameter_count,
@@ -154,7 +155,8 @@ class CAPPackedLinear(nn.Module):
         if self.rank == 0:
             low_rank = self.low_rank_left.new_zeros((self.out_features, self.in_features))
         else:
-            low_rank = self.low_rank_left @ self.low_rank_right
+            with _fp32_products(self.low_rank_left):
+                low_rank = self.low_rank_left @ self.low_rank_right
         if self.sparse_entries == 0:
             return low_rank
         sparse = low_rank.new_zeros((self.out_features, self.in_features))
@@ -187,6 +189,10 @@ class CAPPackedLinear(nn.Module):
         self._cached_weight = None
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        with _fp32_products(inputs):
+            return self._apply_factors(inputs)
+
+    def _apply_factors(self, inputs: torch.Tensor) -> torch.Tensor:
         bias = (
             self.bias.to(dtype=inputs.dtype, device=inputs.device)
             if self.bias is not None
@@ -210,6 +216,21 @@ class CAPPackedLinear(nn.Module):
                 output = inputs.new_zeros(output_shape)
             return output + bias if bias is not None else output
         sparse_indices = self.sparse_indices.to(device=inputs.device)
+        # Sparse matrix multiplication avoids building [tokens, nonzeros]
+        # intermediates during calibration on long sequences.
+        if inputs.device.type in ("cpu", "cuda"):
+            dtype = torch.float64 if inputs.dtype == torch.float64 else torch.float32
+            sparse = torch.sparse_coo_tensor(
+                sparse_indices.T,
+                self.sparse_values.to(device=inputs.device, dtype=dtype),
+                (self.out_features, self.in_features),
+                is_coalesced=True,
+            )
+            flat = inputs.reshape(-1, self.in_features).to(dtype)
+            residual = torch.sparse.mm(sparse, flat.T).T.to(inputs.dtype)
+            residual = residual.reshape(*inputs.shape[:-1], self.out_features)
+            result = residual if output is None else output + residual
+            return result + bias if bias is not None else result
         rows = sparse_indices[:, 0]
         cols = sparse_indices[:, 1]
         values = self.sparse_values.to(dtype=inputs.dtype, device=inputs.device)
@@ -240,8 +261,9 @@ def _factorize_low_rank(compression: CAPCompression) -> tuple[torch.Tensor, torc
         return torch.zeros((rows, 0), dtype=torch.float32), torch.zeros(
             (0, cols), dtype=torch.float32
         )
-    left = torch.from_numpy((u[:, keep] * sigma[keep]).astype(np.float32))
-    right = torch.from_numpy(vt[keep, :].astype(np.float32))
+    root = np.sqrt(sigma[keep])
+    left = torch.from_numpy((u[:, keep] * root).astype(np.float32))
+    right = torch.from_numpy((root[:, None] * vt[keep, :]).astype(np.float32))
     return left, right
 
 
@@ -321,7 +343,7 @@ def build_cap_calibration_evaluator(
                 target_by_name[name].module, compression
             )
         originals = _patch_modules(model, packed_modules)
-        was_training = model.training
+        modes = [(child, child.training) for child in model.modules()]
         model.eval()
         try:
             losses: list[float] = []
@@ -352,7 +374,8 @@ def build_cap_calibration_evaluator(
             return float(np.average(losses, weights=weights))
         finally:
             _patch_modules(model, originals)
-            model.train(was_training)
+            for child, training in modes:
+                child.training = training
 
     return evaluator
 
@@ -415,6 +438,9 @@ def run_cap_compression(
     max_iter: int = 200,
     policy_steps: int = 80,
     samples_per_step: int = 8,
+    learning_rate: float = 0.1,
+    beta: float = 0.9,
+    lam: float | None = None,
     seed: int | None = None,
     rpca_backend: str = "numpy",
     rpca_device: object | None = None,
@@ -434,6 +460,8 @@ def run_cap_compression(
         for name, module in modules.items()
     }
     score_fn = evaluator
+    if score_fn is not None and calibration_batches is not None:
+        raise ValueError("supply a calibration evaluator or calibration batches")
     if score_fn is None and calibration_batches is not None:
         if loss_fn is None:
             raise ValueError("loss_fn is required when calibration_batches are supplied")
@@ -442,6 +470,9 @@ def run_cap_compression(
         matrices,
         total_budget=total_budget,
         evaluator=score_fn,
+        learning_rate=learning_rate,
+        beta=beta,
+        lam=lam,
         max_iter=max_iter,
         policy_steps=policy_steps,
         samples_per_step=samples_per_step,

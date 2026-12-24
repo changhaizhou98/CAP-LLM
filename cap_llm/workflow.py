@@ -48,6 +48,9 @@ def cap_compress(
     max_iter: int = 20,
     policy_steps: int = 4,
     samples_per_step: int = 2,
+    learning_rate: float = 0.1,
+    beta: float = 0.9,
+    lam: float | None = None,
     seed: int | None = 0,
     inplace: bool = False,
     device: object | None = None,
@@ -101,6 +104,9 @@ def cap_compress(
         max_iter=max_iter,
         policy_steps=policy_steps,
         samples_per_step=samples_per_step,
+        learning_rate=learning_rate,
+        beta=beta,
+        lam=lam,
         seed=seed,
         rpca_backend=rpca_backend,
         rpca_device=resolved_device,
@@ -119,7 +125,15 @@ def cap_compress(
         if calibration_batches is not None
         else "mean_relative_frobenius_error"
     )
-    summary["parameter_budget"] = budget
+    summary.update(
+        parameter_budget=budget,
+        policy_steps=policy_steps,
+        samples_per_step=samples_per_step,
+        learning_rate=learning_rate,
+        beta=beta,
+        rpca_lambda=lam,
+        selection="global_probability_order",
+    )
     summary["packed_bytes_excluding_bias"] = sum(
         v.numel() * v.element_size()
         for m in method_result.compressed_model.modules()

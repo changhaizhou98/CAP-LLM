@@ -85,3 +85,52 @@ def test_evaluation_failure_restores_model():
     with pytest.raises(RuntimeError, match="evaluation failed"):
         scorer({"0": targets[0].identity_compression()})
     assert model[0] is original and model.training
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_cap_global_search_and_packed_residual():
+    torch.manual_seed(2)
+    base = nn.Sequential(nn.Linear(48, 32, bias=False), nn.Linear(32, 24, bias=False)).cuda()
+    x = torch.randn(2, 7, 48, device="cuda")
+    y = base(x).detach()
+    from cap_llm.layers import run_cap_compression
+
+    result = run_cap_compression(
+        base,
+        total_budget=1000,
+        calibration_batches=[x],
+        loss_fn=lambda m, b: (m(b) - y).square().mean(),
+        max_iter=32,
+        policy_steps=3,
+        samples_per_step=2,
+        rpca_backend="torch",
+        rpca_device="cuda",
+        seed=9,
+    )
+    a, b = result.compressed_model
+    assert a.parameter_count + b.parameter_count <= 1000
+    assert a.sparse_entries + b.sparse_entries > 0
+
+    # A dense reconstruction at the platform TF32 default is not a
+    # high-precision oracle. Build an independent reference from the selected
+    # arrays before FP32 packing, and retain the original tolerance.
+    def dense(name):
+        return torch.from_numpy(result.global_result.compressions[name].reconstructed).to(x.device)
+
+    oracle = ((x.double() @ dense("0").T) @ dense("1").T).float()
+    precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        expected = (x @ a.reconstructed_weight().T) @ b.reconstructed_weight().T
+        torch.testing.assert_close(expected, oracle, rtol=2e-4, atol=2e-5)
+        for setting in ("high", "highest"):
+            torch.set_float32_matmul_precision(setting)
+            actual = result.compressed_model(x)
+            assert torch.get_float32_matmul_precision() == setting
+            torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)
+            torch.testing.assert_close(actual, oracle, rtol=2e-4, atol=2e-5)
+            assert result.global_result.final_loss == pytest.approx(
+                float((actual - y).square().mean()), rel=2e-5
+            )
+    finally:
+        torch.set_float32_matmul_precision(precision)

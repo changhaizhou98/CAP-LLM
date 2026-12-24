@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
@@ -93,7 +94,7 @@ class CAPPolicyStep:
     step: int
     reward: float
     reconstruction_error: float
-    parameter_count: int
+    parameter_count: float
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,8 @@ def robust_pca(
     downstream Stage 2 logic is unchanged.
     """
 
+    if any(v is not None and (not np.isfinite(v) or v <= 0) for v in (lam, mu, tol)):
+        raise ValueError("RPCA parameters and tolerance must be finite and positive")
     if max_iter <= 0 or tol <= 0:
         raise ValueError("max_iter and tol must be positive")
     if np.ndim(matrix) != 2 or 0 in np.shape(matrix):
@@ -166,6 +169,24 @@ def robust_pca(
     )
 
 
+@contextmanager
+def _fp32_products(value):
+    """Keep FP32 factor and residual paths comparable when CUDA defaults to TF32."""
+    import torch
+
+    change = value.is_cuda and value.dtype == torch.float32
+    if change:
+        previous = torch.get_float32_matmul_precision()
+        change = previous != "highest"
+    if change:
+        torch.set_float32_matmul_precision("highest")
+    try:
+        yield
+    finally:
+        if change:
+            torch.set_float32_matmul_precision(previous)
+
+
 def _robust_pca_torch(
     matrix: np.ndarray,
     *,
@@ -201,7 +222,8 @@ def _robust_pca_torch(
     for iteration in range(1, max_iter + 1):
         u, sigma, vt = torch.linalg.svd(w - sparse + dual / mu_v, full_matrices=False)
         sigma_shrunk = torch.clamp(sigma - 1.0 / mu_v, min=0.0)
-        low_rank = (u * sigma_shrunk) @ vt
+        with _fp32_products(w):
+            low_rank = (u * sigma_shrunk) @ vt
         residual_in = w - low_rank + dual / mu_v
         sparse = torch.sign(residual_in) * torch.clamp(
             torch.abs(residual_in) - lam_v / mu_v, min=0.0
@@ -320,16 +342,6 @@ def _selection_from_candidates(
     return np.asarray([candidate.id in selected_ids for candidate in candidates], dtype=bool)
 
 
-def _selected_candidates_from_selection(
-    candidates: tuple[CAPCandidate, ...], selection: np.ndarray
-) -> tuple[CAPCandidate, ...]:
-    return tuple(
-        candidate
-        for candidate, selected in zip(candidates, selection.astype(bool))
-        if bool(selected)
-    )
-
-
 def _compression_from_selection(rpca: RPCAResult, selection: np.ndarray) -> CAPCompression:
     u, sigma, vt = rpca.svd
     kinds, indices, _, costs, _ = rpca.table
@@ -339,8 +351,10 @@ def _compression_from_selection(rpca: RPCAResult, selection: np.ndarray) -> CAPC
     sparse_mask_flat = np.zeros(rpca.sparse.size, dtype=bool)
     rank_mask[indices[(kinds == 0) & selection]] = True
     sparse_mask_flat[indices[(kinds == 1) & selection]] = True
-    left = u[:, rank_mask] * sigma[rank_mask]
-    right = vt[rank_mask, :]
+    # Eqs. 15-17 absorb sqrt(sigma) into each of the two factors.
+    root = np.sqrt(sigma[rank_mask])
+    left = u[:, rank_mask] * root
+    right = root[:, None] * vt[rank_mask, :]
     low_rank = left @ right
     sparse_mask = sparse_mask_flat.reshape(rpca.sparse.shape)
     sparse = rpca.sparse * sparse_mask
@@ -380,11 +394,6 @@ def compress_global_rank_sparsity(
     return _compression_from_selection(rpca, selection)
 
 
-def _sigmoid(values: np.ndarray) -> np.ndarray:
-    clipped = np.clip(values, -40.0, 40.0)
-    return 1.0 / (1.0 + np.exp(-clipped))
-
-
 def optimize_global_rank_sparsity(
     matrix: np.ndarray,
     *,
@@ -394,105 +403,91 @@ def optimize_global_rank_sparsity(
     policy_steps: int = 120,
     samples_per_step: int = 8,
     learning_rate: float = 0.1,
-    budget_penalty: float = 2.0,
     seed: int | None = None,
 ) -> CAPSearchResult:
-    """CAP-style global rank/sparsity search with Bernoulli policy optimization."""
-
-    if budget <= 0:
-        raise ValueError("budget must be positive")
-    if policy_steps <= 0:
-        raise ValueError("policy_steps must be positive")
-    if samples_per_step <= 0:
-        raise ValueError("samples_per_step must be positive")
-    if learning_rate <= 0:
-        raise ValueError("learning_rate must be positive")
-
-    matrix_array = np.asarray(matrix, dtype=np.float64)
-    rpca = robust_pca(matrix_array, lam=lam, max_iter=max_iter)
-    _, _, values, costs, _ = _candidate_table(rpca)
-    if len(values) == 0:
-        empty = np.zeros(0, dtype=bool)
-        compression = _compression_from_selection(rpca, empty)
-        step = CAPPolicyStep(
-            1,
-            -_relative_error(matrix_array, compression),
-            _relative_error(matrix_array, compression),
-            0,
-        )
-        return CAPSearchResult(compression, step.reward, tuple([step] * policy_steps))
-
-    rng = np.random.default_rng(seed)
-    greedy = compress_global_rank_sparsity(matrix_array, budget=budget, lam=lam, max_iter=max_iter)
-    greedy_selection = np.zeros(len(values), dtype=bool)
-    kinds, indices, _, _, _ = _candidate_table(rpca)
-    for item, (kind, index) in enumerate(zip(kinds, indices)):
-        if kind == 0:
-            greedy_selection[item] = bool(greedy.rank_mask[index])
-        else:
-            greedy_selection[item] = bool(greedy.sparse_mask.ravel()[index])
-
-    logits = np.log((values / (values.max() + 1e-12)) + 1e-3)
-    logits += greedy_selection.astype(np.float64)
-    best_selection = greedy_selection.copy()
-    best_compression = _compression_from_selection(rpca, best_selection)
-    best_error = _relative_error(matrix_array, best_compression)
-    best_reward = -best_error
-    baseline = best_reward
-    history: list[CAPPolicyStep] = []
-
-    for step in range(1, policy_steps + 1):
-        probs = _sigmoid(logits)
-        grad = np.zeros_like(logits)
-        step_best_reward = -float("inf")
-        step_best_error = float("inf")
-        step_best_cost = 0
-
-        for _ in range(samples_per_step):
-            sample = rng.random(len(probs)) < probs
-            cost = int(np.sum(costs * sample))
-            compression = _compression_from_selection(rpca, sample)
-            error = _relative_error(matrix_array, compression)
-            overflow = max(0, cost - budget) / max(float(budget), 1.0)
-            reward = -error - budget_penalty * overflow
-            grad += (reward - baseline) * (sample.astype(np.float64) - probs)
-
-            if cost <= budget and reward > best_reward:
-                best_reward = reward
-                best_selection = sample.copy()
-                best_compression = compression
-            if reward > step_best_reward:
-                step_best_reward = reward
-                step_best_error = error
-                step_best_cost = cost
-
-        baseline = 0.9 * baseline + 0.1 * step_best_reward
-        logits += learning_rate * grad / float(samples_per_step)
-        history.append(
-            CAPPolicyStep(
-                step, float(step_best_reward), float(step_best_error), int(step_best_cost)
-            )
-        )
-
-    final_compression = _compression_from_selection(rpca, best_selection)
-    final_reward = -_relative_error(matrix_array, final_compression)
-    return CAPSearchResult(final_compression, max(best_reward, final_reward), tuple(history))
+    """Run the same probability updates for a single reconstruction objective."""
+    result = optimize_global_rank_sparsity_for_matrices(
+        {"matrix": matrix},
+        total_budget=budget,
+        lam=lam,
+        max_iter=max_iter,
+        policy_steps=policy_steps,
+        samples_per_step=samples_per_step,
+        learning_rate=learning_rate,
+        seed=seed,
+    )
+    history = tuple(
+        CAPPolicyStep(row.step, -row.loss, row.loss, row.parameter_count) for row in result.history
+    )
+    return CAPSearchResult(result.compressions["matrix"], -result.final_loss, history)
 
 
 @dataclass(frozen=True)
 class CAPGlobalPolicyStep:
     step: int
     loss: float
-    parameter_count: int
+    parameter_count: float
+    expected_parameters: float
+    baseline: float
 
 
 @dataclass(frozen=True)
 class CAPGlobalSearchResult:
     compressions: dict[str, CAPCompression]
     parameter_count: int
-    best_loss: float
+    final_loss: float
     history: tuple[CAPGlobalPolicyStep, ...]
-    selected_candidates: tuple[CAPCandidate, ...] = ()
+    probabilities: dict[str, np.ndarray]
+
+    @property
+    def selected_count(self) -> int:
+        return sum(
+            int(np.count_nonzero(c.rank_mask) + np.count_nonzero(c.sparse_mask))
+            for c in self.compressions.values()
+        )
+
+    @property
+    def selected_candidates(self) -> tuple[CAPCandidate, ...]:
+        """Materialize detailed metadata only for callers requesting it."""
+        rows = []
+        for name, comp in self.compressions.items():
+            shape = comp.sparse.shape
+            indices = np.flatnonzero(comp.rank_mask)
+            if len(indices):
+                left, right = comp.factors
+                singular = np.linalg.norm(left, axis=0) * np.linalg.norm(right, axis=1)
+                for index, value in zip(indices, singular, strict=True):
+                    kind = CAPCandidateKind.RANK
+                    rows.append(
+                        CAPCandidate(
+                            _candidate_id(name, kind, int(index)),
+                            name,
+                            kind,
+                            int(index),
+                            float(value),
+                            sum(shape),
+                            shape,
+                        )
+                    )
+            for index in np.flatnonzero(comp.sparse_mask):
+                kind = CAPCandidateKind.SPARSE
+                rows.append(
+                    CAPCandidate(
+                        _candidate_id(name, kind, int(index)),
+                        name,
+                        kind,
+                        int(index),
+                        abs(float(comp.sparse.flat[index])),
+                        1,
+                        shape,
+                    )
+                )
+        return tuple(rows)
+
+    @property
+    def best_loss(self):
+        """Compatibility name. This is the loss of the deterministic deployment mask."""
+        return self.final_loss
 
 
 def _compressions_from_global_selection(
@@ -521,17 +516,42 @@ def _global_default_loss(
 
 
 def _project_probabilities(probs: np.ndarray, costs: np.ndarray, budget: int) -> np.ndarray:
-    clipped = np.clip(probs, 1e-3, 1.0 - 1e-3)
-    expected = float(np.sum(clipped * costs))
-    if expected > budget:
-        clipped = clipped * (float(budget) / (expected + 1e-12))
-    return clipped
+    """Euclidean projection onto [0,1]^n with costs @ p <= K (Eq. 9).
+
+    KKT gives p_i = clip(z_i - multiplier * cost_i, 0, 1). Take the
+    feasible side of the bisection bracket, including at floating-point ties.
+    """
+    if not np.isfinite(probs).all():
+        raise FloatingPointError("nonfinite policy update")
+    clipped = np.clip(probs, 0.0, 1.0)
+    if costs @ clipped <= budget:
+        return clipped
+    lo, hi = 0.0, float(np.max(probs / costs))
+    for _ in range(64):
+        mid = (lo + hi) * 0.5
+        if mid == lo or mid == hi:
+            break
+        if costs @ np.clip(probs - mid * costs, 0.0, 1.0) > budget:
+            lo = mid
+        else:
+            hi = mid
+    return np.clip(probs - hi * costs, 0.0, 1.0)
 
 
 def _select_by_probabilities(probs: np.ndarray, costs: np.ndarray, budget: int) -> np.ndarray:
     selection = np.zeros(len(probs), dtype=bool)
     used = 0
-    for index in np.argsort(-probs):
+    # Take the entire affordable prefix in one operation. After the
+    # first overflow only a small residual budget can remain.
+    order = np.argsort(-probs, kind="stable")
+    cumulative = np.cumsum(costs[order], dtype=np.int64)
+    end = int(np.searchsorted(cumulative, budget, side="right"))
+    selection[order[:end]] = True
+    if end:
+        used = int(cumulative[end - 1])
+    for index in order[end:]:
+        if used == budget:
+            break
         cost = int(costs[index])
         if used + cost > budget:
             continue
@@ -550,7 +570,8 @@ def optimize_global_rank_sparsity_for_matrices(
     policy_steps: int = 120,
     samples_per_step: int = 8,
     learning_rate: float = 0.1,
-    budget_penalty: float = 2.0,
+    beta: float = 0.9,
+    epsilon: float = 1e-8,
     seed: int | None = None,
     backend: str = "numpy",
     device: object | None = None,
@@ -567,26 +588,31 @@ def optimize_global_rank_sparsity_for_matrices(
         raise ValueError("total_budget must be positive")
     if policy_steps <= 0 or samples_per_step <= 0:
         raise ValueError("policy_steps and samples_per_step must be positive")
-    if learning_rate <= 0:
-        raise ValueError("learning_rate must be positive")
+    if (
+        not np.isfinite([beta, epsilon, learning_rate]).all()
+        or not 0 < beta < 1
+        or epsilon <= 0
+        or learning_rate <= 0
+    ):
+        raise ValueError("require finite positive learning_rate and epsilon and beta in (0,1)")
 
     matrix_arrays = {
         name: np.asarray(matrix, dtype=np.float64) for name, matrix in matrices.items()
     }
-    pool = build_cap_candidate_pool(
-        matrix_arrays, lam=lam, max_iter=max_iter, backend=backend, device=device
-    )
-    rpcas = dict(pool.decompositions)
-    offsets: dict[str, tuple[int, int]] = {}
-    values_list: list[np.ndarray] = []
-    costs_list: list[np.ndarray] = []
+    # Use a canonical order for tied probabilities. Do not allocate a
+    # Python candidate object for every nonzero weight during training.
+    rpcas = {
+        name: robust_pca(
+            matrix_arrays[name], lam=lam, max_iter=max_iter, backend=backend, device=device
+        )
+        for name in sorted(matrix_arrays)
+    }
+    offsets = {}
     cursor = 0
     for name, rpca in rpcas.items():
-        _, _, values, costs, _ = _candidate_table(rpca)
-        values_list.append(values)
-        costs_list.append(costs)
-        offsets[name] = (cursor, cursor + len(values))
-        cursor += len(values)
+        start = cursor
+        cursor += len(rpca.table[3])
+        offsets[name] = (start, cursor)
 
     def score_fn(comps: dict[str, CAPCompression]) -> float:
         value = (
@@ -598,66 +624,49 @@ def optimize_global_rank_sparsity_for_matrices(
             raise ValueError("calibration loss must be finite")
         return value
 
-    if cursor == 0:
-        selection = np.zeros(0, dtype=bool)
-        compressions = _compressions_from_global_selection(rpcas, offsets, selection)
-        return CAPGlobalSearchResult(compressions, 0, score_fn(compressions), (), ())
-
-    values = np.concatenate(values_list)
-    costs = np.concatenate(costs_list).astype(np.float64)
+    costs = np.concatenate([rpca.table[3] for rpca in rpcas.values()]).astype(np.float64)
     rng = np.random.default_rng(seed)
-    probs = values / (float(values.max()) + 1e-12)
-    probs = _project_probabilities(np.clip(probs, 0.05, 0.95), costs, total_budget)
+    probs = np.full(cursor, min(0.5, total_budget / max(float(costs.sum()), 1.0)))
 
-    initial_selection = _select_by_probabilities(probs, costs, total_budget)
-    initial_compressions = _compressions_from_global_selection(rpcas, offsets, initial_selection)
-    best_selection = initial_selection.copy()
-    best_loss = float(score_fn(initial_compressions))
-    baseline = best_loss
-    history: list[CAPGlobalPolicyStep] = []
+    def measure(mask):
+        return score_fn(_compressions_from_global_selection(rpcas, offsets, mask))
 
-    for step in range(1, policy_steps + 1):
-        grad = np.zeros_like(probs)
-        step_best_loss = float("inf")
-        step_best_cost = 0
-        for _ in range(samples_per_step):
-            sample = rng.random(len(probs)) < probs
-            cost = int(np.sum(costs * sample))
-            compressions = _compressions_from_global_selection(rpcas, offsets, sample)
-            loss = float(score_fn(compressions))
-            overflow = max(0, cost - total_budget) / max(float(total_budget), 1.0)
-            penalized_loss = loss + budget_penalty * overflow
-            grad += (
-                (penalized_loss - baseline)
-                * (sample.astype(np.float64) - probs)
-                / (probs * (1.0 - probs) + 1e-8)
+    history = []
+    if cursor:
+        # A separate draw initializes the EMA on the scale of the task loss.
+        baseline = measure(rng.random(cursor) < probs)
+        for step in range(1, policy_steps + 1):
+            grad = np.zeros_like(probs)
+            losses = []
+            sampled_costs = []
+            denominator = probs * (1.0 - probs) + epsilon
+            for _ in range(samples_per_step):
+                mask = rng.random(cursor) < probs
+                loss = measure(mask)
+                # Eqs. 11-13. Update the baseline on each loss, then
+                # average the score-function estimates at the same policy.
+                baseline = beta * baseline + (1.0 - beta) * loss
+                grad += (loss - baseline) * (mask.astype(float) - probs) / denominator
+                losses.append(loss)
+                sampled_costs.append(costs @ mask)
+            probs = _project_probabilities(
+                probs - learning_rate * grad / samples_per_step, costs, total_budget
             )
-            if cost <= total_budget and loss < best_loss:
-                best_loss = loss
-                best_selection = sample.copy()
-            if penalized_loss < step_best_loss:
-                step_best_loss = penalized_loss
-                step_best_cost = cost
-        baseline = 0.9 * baseline + 0.1 * step_best_loss
-        probs = _project_probabilities(
-            probs - learning_rate * grad / float(samples_per_step), costs, total_budget
-        )
-        history.append(CAPGlobalPolicyStep(step, float(step_best_loss), int(step_best_cost)))
+            history.append(
+                CAPGlobalPolicyStep(
+                    step,
+                    float(np.mean(losses)),
+                    float(np.mean(sampled_costs)),
+                    float(costs @ probs),
+                    float(baseline),
+                )
+            )
 
-    deterministic = _select_by_probabilities(probs, costs, total_budget)
-    deterministic_compressions = _compressions_from_global_selection(rpcas, offsets, deterministic)
-    deterministic_loss = float(score_fn(deterministic_compressions))
-    if deterministic_loss <= best_loss:
-        final_selection = deterministic
-        final_loss = deterministic_loss
-    else:
-        final_selection = best_selection
-        final_loss = best_loss
-    final_compressions = _compressions_from_global_selection(rpcas, offsets, final_selection)
+    # Eq. 14 ranks by learned probability itself. No sample is eligible
+    # to replace this deterministic mask, even if it had a lower loss.
+    selection = _select_by_probabilities(probs, costs, total_budget)
+    final = _compressions_from_global_selection(rpcas, offsets, selection)
+    probabilities = {name: probs[start:end] for name, (start, end) in offsets.items()}
     return CAPGlobalSearchResult(
-        final_compressions,
-        int(np.sum(costs * final_selection)),
-        float(final_loss),
-        tuple(history),
-        _selected_candidates_from_selection(pool.candidates, final_selection),
+        final, int(costs @ selection), score_fn(final), tuple(history), probabilities
     )

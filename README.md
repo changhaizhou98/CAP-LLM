@@ -27,10 +27,10 @@ Start with a few linear maps. Set `MODEL_DIR` to a local Hugging Face causal lan
 ```bash
 python -m cap_llm --model-id "$MODEL_DIR" --local-files-only \
   --pruner-targets targets.txt --calibration-data calibration.txt \
-  --budget 2000000 --policy-steps 4 --samples-per-step 2 --output runs/cap
+  --budget 2000000 --policy-steps 80 --samples-per-step 8 --output runs/cap
 ```
 
-The CLI stores the summary in `summary.json`. The Python API returns the compressed model as well.
+The CLI stores the summary in `summary.json`. The Python API returns the compressed model as well. These are example budgets. For larger calibration runs, choose `--calibration-max-samples`, `--policy-steps`, `--samples-per-step` and `--learning-rate` for the task and loss scale.
 
 ```python
 from cap_llm.layers import run_cap_compression
@@ -56,9 +56,16 @@ The callback receives the candidate model and one batch. Lower losses are better
 
 A rank-one direction of an `m × n` matrix costs `m + n` values. Each sparse entry costs one value. Sparse indices and bias occupy additional storage. The report separates the selected value count from bytes in the factors, sparse coordinates and residual values. Smaller parameter counts need not reduce memory or latency.
 
-The implementation uses ADMM for robust PCA and searches a finite candidate pool. Intermediate Bernoulli samples can exceed the budget and receive a penalty. Only feasible selections are eligible for the final result. Selected factors are retained directly to avoid introducing spurious directions through roundoff.
+[The ICLR paper](https://arxiv.org/pdf/2505.03801v3) specifies two stages.
 
-The NumPy decomposition uses float64. The optional Torch backend uses float32. Candidate construction, dense SVD and repeated model evaluation can be expensive. This is a reference implementation for method experiments. It does not implement the paper's optimized serving system or claim hardware speedups.
+1. **RPCA, Eqs. 3–8.** ADMM alternates singular value thresholding and elementwise soft thresholding, then updates the dual variable. The default `λ` is `1 / sqrt(max(m, n))`. Use `--rpca-lambda` to change it.
+2. **Global selection, Eqs. 9–17.** Give each nonzero singular direction and residual entry a Bernoulli probability. Initialize all probabilities to the smaller of 0.5 and the budget divided by total candidate cost. Use an independent pilot mask to initialize the loss baseline. For every sample update the exponential moving average (`--beta` defaults to 0.9), then use the centered loss to estimate the gradient with respect to probabilities. Average gradients across the mask batch. Project onto the box and the cost-weighted expected budget after every update. A stochastic mask can cost more than the budget. Its loss is the unmodified calibration loss.
+
+The final mask uses descending learned probability across all matrices. It skips candidates that no longer fit. Ties use layer name, rank before sparse entry, then local index. This can leave unused capacity when no remaining candidate fits. Split each retained singular value equally between its two factors using its square root. The final loss is evaluated on this deterministic mask. `best_loss` is retained as a compatibility alias for `final_loss`. The former overflow penalty and best-random-mask fallback have been removed.
+
+`result.global_result.history` contains mean sampled loss, mean sampled cost, projected expected cost and the EMA baseline for each step. `probabilities` stores each layer's probabilities in the order of its nonzero singular values followed by nonzero sparse entries in row-major order. The low-level `compress_global_rank_sparsity` helper is a magnitude-based allocation utility. Use `run_cap_compression` with calibration batches for learned pruning.
+
+The NumPy decomposition uses float64. The optional Torch backend uses float32. For CUDA FP32 matrix products the reference path temporarily requests the highest matmul precision and restores the previous setting. Because PyTorch exposes this setting process-wide, run calibration separately from concurrent workloads that modify it. Candidate construction, dense SVD and repeated model evaluation can be expensive. This is a reference implementation for method experiments. It does not implement the paper's optimized serving system or claim hardware speedups.
 
 ## Provenance
 

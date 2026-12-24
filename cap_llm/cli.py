@@ -35,6 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-iter", type=int, default=20)
     parser.add_argument("--policy-steps", type=int, default=4)
     parser.add_argument("--samples-per-step", type=int, default=2)
+    parser.add_argument("--learning-rate", type=float, default=0.1)
+    parser.add_argument("--beta", type=float, default=0.9)
+    parser.add_argument("--rpca-lambda", type=float)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--revision", default=None)
     parser.add_argument("--local-files-only", action="store_true")
@@ -80,6 +83,9 @@ def main(argv: list[str] | None = None) -> int:
         max_iter=args.max_iter,
         policy_steps=args.policy_steps,
         samples_per_step=args.samples_per_step,
+        learning_rate=args.learning_rate,
+        beta=args.beta,
+        lam=args.rpca_lambda,
         seed=args.seed,
         device=args.device,
         dtype=args.dtype,
